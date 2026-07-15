@@ -1,0 +1,318 @@
+"""
+Look Twice — The REAL attention-based LoT with working bbox extraction.
+"""
+import json
+import math
+import os
+import numpy as np
+import torch
+from tqdm import tqdm
+from mathruler.grader import grade_answer, extract_boxed_content
+
+IMAGE_TOKEN_ID = 151655
+HIDDEN_DIM = 2048
+LOT_VIS_START, LOT_VIS_END = 12, 30
+LOT_SINK_START, LOT_SINK_END = 12, 30
+LOT_SINK_PERCENTILE = 25
+LOT_BBOX_BETA = 2.0
+REASONING_TAIL = "Please reason step by step, and put your final answer within \boxed{}."
+
+def evaluate_math(predicts, gts):
+    scores = []
+    for pred, gt in zip(predicts, gts):
+        pred_ans = extract_boxed_content(pred)
+        if isinstance(gt, list):
+            r = any(grade_answer(pred_ans, g) for g in gt)
+        else:
+            r = grade_answer(pred_ans, gt)
+        scores.append(r)
+    return scores
+
+class VisAttentionExtractor:
+    def __init__(self, model, Dsink, model_type="qwen2_5_vl"):
+        self.model = model
+        self.Dsink = Dsink
+        self.model_type = model_type
+        from TTA.trainer.model_utils import MODEL_REGISTRY
+        self._attn_class = MODEL_REGISTRY[model_type]["attention_class"]
+        self._decoder_class = MODEL_REGISTRY[model_type]["decoder_layer_class"]
+        self.vis_ranges = []
+        self._hooks = []
+
+    def _find_layer_idx(self, module_name):
+        parts = module_name.split(".")
+        for i, p in enumerate(parts):
+            if p == "layers" and i + 1 < len(parts):
+                try:
+                    return int(parts[i + 1])
+                except ValueError:
+                    pass
+        return -1
+
+    def register(self, input_ids):
+        batch_size = input_ids.size(0)
+        device = next(self.model.parameters()).device
+        self.vis_ranges = []
+        for i in range(batch_size):
+            ids = input_ids[i]
+            vis_indices = torch.where(ids == IMAGE_TOKEN_ID)[0]
+            if len(vis_indices) > 0:
+                s, e = vis_indices[0].item(), vis_indices[-1].item() + 1
+                self.vis_ranges.append((s, e))
+            else:
+                self.vis_ranges.append(None)
+        self.a_vis_sum = [None for _ in range(batch_size)]
+        self.count_attn = [0 for _ in range(batch_size)]
+        self.sink_sum = [None for _ in range(batch_size)]
+        self.count_sink = [0 for _ in range(batch_size)]
+        self._hooks = []
+        for name, mod in self.model.named_modules():
+            cls = mod.__class__.__name__
+            idx = self._find_layer_idx(name)
+            if self._attn_class in cls and LOT_VIS_START <= idx < LOT_VIS_END:
+                self._hooks.append(mod.register_forward_hook(self._make_attn_hook(idx, device)))
+            if self._decoder_class in cls and LOT_SINK_START <= idx < LOT_SINK_END:
+                self._hooks.append(mod.register_forward_hook(self._make_sink_hook(idx, device)))
+
+    def _make_attn_hook(self, layer_idx, device):
+        def hook(module, input, output):
+            if not (isinstance(output, tuple) and len(output) == 2):
+                return
+            attn_w = output[1]
+            if attn_w is None or attn_w.dim() != 4 or attn_w.shape[2] <= 1:
+                return
+            for i, vr in enumerate(self.vis_ranges):
+                if vr is None:
+                    continue
+                vis_start, vis_end = vr
+                if attn_w.shape[3] < vis_end or attn_w.shape[2] < vis_start:
+                    continue
+                q_start = vis_start
+                q_end = min(attn_w.shape[2], vis_start + (attn_w.shape[3] - vis_start))
+                if q_end <= q_start:
+                    continue
+                try:
+                    q_to_vis = attn_w[i, :, q_start:q_end, vis_start:vis_end]
+                    a_vis_i = q_to_vis.mean(dim=(0, 1))
+                    if self.a_vis_sum[i] is None:
+                        self.a_vis_sum[i] = a_vis_i
+                    else:
+                        self.a_vis_sum[i] = self.a_vis_sum[i] + a_vis_i
+                    self.count_attn[i] += 1
+                except RuntimeError:
+                    pass
+        return hook
+
+    def _make_sink_hook(self, layer_idx, device):
+        def hook(module, input, output):
+            if not isinstance(output, tuple):
+                return
+            hs = output[0]
+            if hs.size(1) <= 1:
+                return
+            for i, vr in enumerate(self.vis_ranges):
+                if vr is None:
+                    continue
+                vis_start, vis_end = vr
+                if hs.size(1) < vis_end:
+                    continue
+                vis_h = hs[i, vis_start:vis_end, :]
+                norms = torch.norm(vis_h, dim=-1) / math.sqrt(HIDDEN_DIM)
+                if self.Dsink:
+                    sink_vals = vis_h[:, self.Dsink].abs().max(dim=-1).values
+                else:
+                    sink_vals = torch.zeros(vis_h.size(0), device=hs.device)
+                scores = sink_vals / (norms + 1e-8)
+                if self.sink_sum[i] is None:
+                    self.sink_sum[i] = scores
+                else:
+                    self.sink_sum[i] = self.sink_sum[i] + scores
+                self.count_sink[i] += 1
+        return hook
+
+    def unregister(self):
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+
+    @torch.no_grad()
+    def extract(self, inputs):
+        self.unregister()
+        self.register(inputs["input_ids"])
+        self.model(**inputs, output_attentions=True)
+        self.unregister()
+
+    def get_per_sample_data(self, input_ids, batch_size):
+        results = []
+        for i in range(batch_size):
+            vr = self.vis_ranges[i]
+            if vr is None:
+                results.append(None)
+                continue
+            vis_start, vis_end = vr
+            num_vis = vis_end - vis_start
+            a_vis = self.a_vis_sum[i]
+            if a_vis is not None and self.count_attn[i] > 0:
+                a_vis = a_vis / self.count_attn[i]
+            sink_scores = self.sink_sum[i]
+            if sink_scores is not None and self.count_sink[i] > 0:
+                sink_scores = sink_scores / self.count_sink[i]
+            results.append({"a_vis": a_vis, "sink_scores": sink_scores,
+                           "vis_start": vis_start, "vis_end": vis_end, "num_vis": num_vis})
+        return results
+
+def compute_bbox(data, image_size=None, tau_pct=25, beta=2.0):
+    if data is None:
+        return None
+    a_vis = data["a_vis"]
+    sink_scores = data["sink_scores"]
+    num_vis = data["num_vis"]
+    if a_vis is None or a_vis.sum() < 1e-8:
+        return None
+    gw = gh = int(math.sqrt(num_vis))
+    while gw * gh != num_vis and gh > 0:
+        gh -= 1
+        gw = num_vis // gh
+    if gh <= 0:
+        return None
+    if sink_scores is not None and len(sink_scores) == num_vis:
+        tau = torch.quantile(sink_scores, tau_pct / 100.0)
+        a_vis = a_vis.clone()
+        a_vis[sink_scores > tau] = 0.0
+        if a_vis.sum() < 1e-8:
+            return None
+    a_norm = a_vis / a_vis.sum()
+    try:
+        attn_2d = a_norm.reshape(gh, gw)
+    except RuntimeError:
+        return None
+    ys = torch.arange(gh, device=a_vis.device, dtype=a_vis.dtype)
+    xs = torch.arange(gw, device=a_vis.device, dtype=a_vis.dtype)
+    cx = (attn_2d * xs[None, :]).sum()
+    cy = (attn_2d * ys[:, None]).sum()
+    sigma_x = torch.sqrt(((attn_2d * (xs[None, :] - cx) ** 2).sum()).clamp(min=1e-10))
+    sigma_y = torch.sqrt(((attn_2d * (ys[:, None] - cy) ** 2).sum()).clamp(min=1e-10))
+    cx_n, cy_n = cx / gw, cy / gh
+    sx_n, sy_n = sigma_x / gw, sigma_y / gh
+    x1 = max(0.0, cx_n.item() - beta * sx_n.item())
+    y1 = max(0.0, cy_n.item() - beta * sy_n.item())
+    x2 = min(1.0, cx_n.item() + beta * sx_n.item())
+    y2 = min(1.0, cy_n.item() + beta * sy_n.item())
+    return {"bbox": (x1, y1, x2, y2), "centroid": (cx_n.item(), cy_n.item())}
+
+def build_msgs(item, bbox_info=None):
+    messages = [{"role": "user", "content": [{"type": "image", "image": item["image"]}]}]
+    text = ""
+    if bbox_info is not None:
+        x1, y1, x2, y2 = bbox_info["bbox"]
+        text += (f"<IMPORTANT_REGION> The image region "
+                 f"[{x1:.2f}, {y1:.2f}, {x2:.2f}, {y2:.2f}] "
+                 f"(normalized coordinates) is most relevant. "
+                 f"Focus your attention on this area. </IMPORTANT_REGION>\n\n")
+    text += f'{item["prompt"]}\n{REASONING_TAIL}'
+    messages[0]["content"].append({"type": "text", "text": text})
+    return messages
+
+class LoTTrainer:
+    def __init__(self, config, dataset, model_type=None):
+        self.config = config
+        self.dataset = dataset
+        self.Dsink = []
+        from transformers import AutoProcessor
+        from TTA.trainer.model_utils import detect_model_type, get_model_class
+        self.processor = AutoProcessor.from_pretrained(
+            config.vllm.reasoning_model, torch_dtype=torch.bfloat16)
+        self.processor.tokenizer.padding_side = "left"
+        self.model_type = model_type or detect_model_type(config.vllm.reasoning_model)
+        ModelClass = get_model_class(self.model_type)
+        self.model = ModelClass.from_pretrained(
+            config.vllm.reasoning_model, torch_dtype=torch.bfloat16,
+            device_map={"": 0}, output_attentions=True, attn_implementation="eager")
+        self.model.eval()
+        self.max_tokens = config.vllm.max_response_tokens
+        self.extractor = VisAttentionExtractor(self.model, self.Dsink, self.model_type)
+        self.save_path = os.path.join("Run", config.task, config.experiment_name, "predictions.jsonl")
+        self.completed_set = set()
+        if os.path.exists(self.save_path):
+            with open(self.save_path) as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                        if "question" in d:
+                            self.completed_set.add(d["question"])
+                    except:
+                        pass
+            print(f"[LoT] Found {len(self.completed_set)} already completed samples")
+
+    def _process_batch(self, msgs, images_pil):
+        texts = [self.processor.apply_chat_template(m, tokenize=False, add_generation_prompt=True) for m in msgs]
+        has_images = any(img is not None for img in images_pil)
+        if has_images:
+            inputs = self.processor(text=texts, images=images_pil, return_tensors="pt", padding=True)
+        else:
+            inputs = self.processor(text=texts, return_tensors="pt", padding=True)
+        return {k: v.to(self.model.device) for k, v in inputs.items()}
+
+    def forward_batch(self, chunk):
+        gts = [x["answer"] for x in chunk]
+        images_pil = [item.get("image") for item in chunk]
+        msgs_plain = [build_msgs(item) for item in chunk]
+        inputs1 = self._process_batch(msgs_plain, images_pil)
+        self.extractor.extract(inputs1)
+        per_sample = self.extractor.get_per_sample_data(inputs1["input_ids"], len(chunk))
+        bboxes = []
+        for i in range(len(chunk)):
+            bboxes.append(compute_bbox(per_sample[i], tau_pct=LOT_SINK_PERCENTILE, beta=LOT_BBOX_BETA))
+        msgs_h = [build_msgs(item, bb) for item, bb in zip(chunk, bboxes)]
+        inputs2 = self._process_batch(msgs_h, images_pil)
+        with torch.no_grad():
+            gen = self.model.generate(**inputs2, max_new_tokens=self.max_tokens, do_sample=False,
+                pad_token_id=self.processor.tokenizer.eos_token_id, eos_token_id=self.processor.tokenizer.eos_token_id)
+        responses = self.processor.batch_decode(gen[:, inputs2["input_ids"].shape[1]:], skip_special_tokens=True)
+        scores = evaluate_math(responses, gts)
+        with open(self.save_path, "a") as f:
+            for i, item in enumerate(chunk):
+                record = {"question": item["prompt"], "ground_truth": item["answer"],
+                    "response": responses[i] if i < len(responses) else "",
+                    "correct": bool(scores[i]) if i < len(scores) else False,
+                    "bbox": bboxes[i]["bbox"] if bboxes[i] is not None else None}
+                f.write(json.dumps(record) + "\n")
+        return {"score_lot": np.mean(scores)}
+
+    def fit(self):
+        bs = getattr(self.config.vllm, "inference_bs", 1)
+        remaining = [item for item in self.dataset if item["prompt"] not in self.completed_set]
+        total_batches = len(remaining) // bs + (1 if len(remaining) % bs else 0)
+        chunks = [remaining[i:i+bs] for i in range(0, len(remaining), bs)]
+        pbar = tqdm(chunks, desc=f"LoT R{getattr(self.config, 'rank', 0)}")
+        all_scores = []
+        if not self.Dsink and len(chunks) > 0:
+            print("[LoT] Profiling sink dimensions...")
+            msgs = [build_msgs(item) for item in chunks[0]]
+            images_pil = [item.get("image") for item in chunks[0]]
+            inputs = self._process_batch(msgs, images_pil)
+            self.extractor.extract(inputs)
+            first_data = self.extractor.get_per_sample_data(inputs["input_ids"], len(chunks[0]))
+            if first_data[0] is not None and first_data[0]["sink_scores"] is not None:
+                scores = first_data[0]["sink_scores"]
+                _, top_idx = torch.topk(scores, min(20, len(scores)))
+                self.Dsink = sorted(top_idx.tolist())
+                self.extractor.Dsink = self.Dsink
+                print(f"[LoT] Dsink = {self.Dsink}")
+        for chunk in chunks:
+            try:
+                result = self.forward_batch(chunk)
+                all_scores.append(result["score_lot"])
+                pbar.update(1)
+                pbar.set_postfix({"acc": f"{np.mean(all_scores):.3f}" if all_scores else 0})
+            except torch.cuda.OutOfMemoryError as e:
+                print(f"OOM: {e}")
+                torch.cuda.empty_cache()
+                continue
+            except Exception as e:
+                print(f"Error: {e}")
+                continue
+        pbar.close()
+        final_score = np.mean(all_scores) if all_scores else 0.0
+        print(f"[LoT] Final score: {final_score:.4f}")
+        return final_score
